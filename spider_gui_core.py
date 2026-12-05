@@ -7,15 +7,18 @@ hidden and stock cards, and asks the deterministic search for the next move.
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from heapq import heappop, heappush
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from threading import Event
 from time import perf_counter
 from typing import NamedTuple
 
 from spider_undo_search import (
-    COLUMN_COUNT, STOCK_ROWS, Action, Ledger, Position, Search, SearchLimit,
-    Weights, encode, reveal, score, successors,
+    COLUMN_COUNT, STOCK_ROWS, Action, Ledger, Node, Position, Weights,
+    encode, key, reveal, score, successors,
 )
 
 RANK_TEXT = {1: "A", 11: "J", 12: "Q", 13: "K"}
@@ -28,7 +31,7 @@ SUIT_SYMBOLS = ("\u2667", "\u2666", "\u2660", "\u2665")  # ♧ ♦ ♠ ♥
 COPIES_PER_CARD = 2  # two decks
 TOTAL_RUNS = 8
 QUICK_NODES, QUICK_SECONDS = 8000, 2.0
-DEEP_NODES, DEEP_SECONDS = 40000, 12.0
+DEEP_NODES, DEEP_SECONDS = 100_000, 20.0
 SAVE_VERSION = 1
 
 _ROW_RE = re.compile(r"^\s*([0-5])\s*[-:=.)]\s*(.*?)\s*$")
@@ -121,20 +124,95 @@ class Recommendation:
         return self.plan[0] if self.plan else None
 
 
-class _Plan(Exception):
-    def __init__(self, actions):
-        self.actions = actions
+class SearchProgress(NamedTuple):
+    expanded: int
+    max_runs: int
+    elapsed: float
 
 
-class _PlanSearch(Search):
-    """Search that stops at the first real action needed to learn a card."""
+class _PlanSearch:
+    """Explore known moves. Paths end at a win or the first unknown flip."""
 
-    def visit(self, apply, current, destination, observed):
+    def __init__(self, position: Position, ledger: Ledger, strict_stock: bool):
+        self.ledger = ledger
+        self.strict_stock = strict_stock
+        self.weights = Weights()
+        self.queues = [[] for _ in range(STOCK_ROWS + 1)]
+        self.nodes = [Node(-1, None, 0)]
+        self.seen = {key(position): 0}
+        self.expanded = 0
+        self.max_runs = position.runs
+        self.best = None
+        self.best_reveal = None
+        self.push(0, 0, position, False)
+
+    def push(self, depth: int, node: int, position: Position, unknown: bool):
+        value = score(position, self.weights) - depth * self.weights.step
+        heappush(self.queues[position.drawn], (-value, node, position, unknown))
+        self.max_runs = max(self.max_runs, position.runs)
+        if node:
+            rank = (position.runs, unknown, value)
+            if self.best is None or rank > self.best[0]:
+                self.best = rank, node
+            if unknown and (self.best_reveal is None or rank > self.best_reveal[0]):
+                self.best_reveal = rank, node
+
+    def run(
+        self, node_cap: int | None, seconds: float | None, cancel_event: Event | None,
+        progress_callback: Callable[[SearchProgress], None] | None, stop_at_reveal: bool,
+    ) -> tuple[int, str]:
+        started = perf_counter()
+        next_update = started
+        queue_index = 0
+        while any(self.queues):
+            now = perf_counter()
+            if progress_callback is not None and now >= next_update:
+                progress_callback(SearchProgress(self.expanded, self.max_runs, now - started))
+                next_update = now + 0.1
+            if cancel_event is not None and cancel_event.is_set():
+                limit = "cancelled"
+                break
+            if node_cap is not None and self.expanded >= node_cap:
+                limit = "node cap"
+                break
+            if seconds is not None and now - started >= seconds:
+                limit = "time cap"
+                break
+
+            queue_index = (queue_index + 1) % len(self.queues)
+            queue = self.queues[queue_index]
+            if not queue:
+                continue
+            _, node, position, unknown = heappop(queue)
+            depth = self.nodes[node].depth
+            if self.seen[key(position)] < depth:
+                continue
+            if position.runs == TOTAL_RUNS or (unknown and stop_at_reveal):
+                return node, ""
+            if unknown:
+                continue
+
+            self.expanded += 1
+            for action, successor in successors(position, self.ledger, self.strict_stock, prune=True):
+                successor, pending = reveal(successor, self.ledger)
+                candidate_key = key(successor)
+                candidate_depth = depth + 1
+                if self.seen.get(candidate_key, candidate_depth + 1) <= candidate_depth:
+                    continue
+                self.seen[candidate_key] = candidate_depth
+                candidate = len(self.nodes)
+                self.nodes.append(Node(node, action, candidate_depth))
+                self.push(candidate_depth, candidate, successor, pending)
+        else:
+            return (self.best_reveal[1] if self.best_reveal else 0), ""
+        return (self.best[1] if self.best else 0), limit
+
+    def actions(self, destination: int) -> tuple[Action, ...]:
         actions = []
         while destination > 0:
             actions.append(self.nodes[destination].action)
             destination = self.nodes[destination].parent
-        raise _Plan(tuple(reversed(actions)))
+        return tuple(reversed(actions))
 
 
 @dataclass
@@ -367,23 +445,29 @@ class Game:
         return snapshot.description
 
     # ---- advice -------------------------------------------------------
-    def recommend(self, node_cap: int = QUICK_NODES, seconds: float = QUICK_SECONDS) -> Recommendation:
+    def recommend(
+        self, node_cap: int | None = QUICK_NODES, seconds: float | None = QUICK_SECONDS, *,
+        cancel_event: Event | None = None,
+        progress_callback: Callable[[SearchProgress], None] | None = None,
+        stop_at_reveal: bool = True,
+    ) -> Recommendation:
+        """Use None to remove a cap. Report progress from the calling thread."""
         if self.pending:
             return Recommendation(status="none", note="Confirm the revealed card first.")
         if self.won:
             return Recommendation(status="won", note="All eight runs completed.")
-        search = _PlanSearch(
-            self.position, self.ledger, self.strict_stock, Weights(), prune=True, stratify=True,
-        )
-        deadline = perf_counter() + seconds
-        try:
-            found = search.advance(None, self.position, node_cap, deadline)
-        except _Plan as plan:
-            return Recommendation(plan.actions, "plan", self.plan_note(plan.actions), search.expanded)
-        except SearchLimit as limit:
-            return self._fallback(f"Search stopped ({limit}); showing best-scored single move.", search.expanded)
-        if found:  # pragma: no cover - _PlanSearch raises at the leaf instead
-            return Recommendation(status="won", note="Winning line found.")
+        search = _PlanSearch(self.position, self.ledger, self.strict_stock)
+        destination, limit = search.run(node_cap, seconds, cancel_event, progress_callback, stop_at_reveal)
+        plan = search.actions(destination)
+        if limit:
+            if not plan:
+                plan = self._fallback_plan()
+            if plan:
+                note = f"Search stopped ({limit}). Showing the best {len(plan)}-step line found."
+                return Recommendation(plan, "limit", note, search.expanded)
+            return Recommendation(status="deadlock", note="No legal moves. Undo.", expanded=search.expanded)
+        if plan:
+            return Recommendation(plan, "plan", self.plan_note(plan), search.expanded)
         # Pruning can hide moves; a deadlocked branch means the player should undo.
         return Recommendation(
             status="deadlock", expanded=search.expanded,
@@ -394,16 +478,17 @@ class Game:
     def plan_note(plan: tuple[Action, ...]) -> str:
         return f"{len(plan)}-step line up to the next unknown card or win."
 
-    def _fallback(self, note: str, expanded: int) -> Recommendation:
+    def _fallback_plan(self) -> tuple[Action, ...]:
         options = self.legal()
         if not options:
-            return Recommendation(status="deadlock", note="No legal moves. Undo.", expanded=expanded)
+            return ()
         weights = Weights()
-        best = max(
-            options,
-            key=lambda pair: (score(reveal(pair[1], self.ledger)[0], weights),),
-        )
-        return Recommendation((best[0],), "limit", note, expanded)
+
+        def rank(option):
+            position, unknown = reveal(option[1], self.ledger)
+            return position.runs, unknown, score(position, weights)
+
+        return (max(options, key=rank)[0],)
 
     def plan_descriptions(self, plan: tuple[Action, ...]) -> list[str]:
         """Describe a plan along the modeled positions (before any unknown reveal)."""

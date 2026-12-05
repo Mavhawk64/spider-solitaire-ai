@@ -6,12 +6,13 @@ import sys
 import tempfile
 import threading
 import unittest
+from itertools import count
 from pathlib import Path
 from unittest.mock import patch
 
 from spider_gui_core import (
     DEEP_NODES, DEEP_SECONDS, QUICK_NODES, QUICK_SECONDS, Action, Card, Game,
-    Ledger, Position, SetupError, describe, encode, parse_setup,
+    Ledger, Position, SearchProgress, SetupError, describe, encode, parse_setup,
 )
 
 try:
@@ -26,6 +27,11 @@ SAMPLE = """0 - AD10DKCAH7DAS8CKDJD3D
 4 - 5H3C9HAH8HKH6H4SAD3C
 5 - 6HJD6S4DQDKS9CQSQC5S"""
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def endgame():
+    piles = ((13, 12), (11, 10), (9, 8), (7, 6), (5, 4), (3,), (2,), (1,), (), ())
+    return Game(Position(tuple((0, bytes(pile)) for pile in piles), 5, 7), Ledger())
 
 
 class ParseTests(unittest.TestCase):
@@ -95,6 +101,57 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(first.plan, again.plan)
         self.assertEqual(first.status, "plan")
         self.assertIn(first.first, [action for action, _ in self.game.legal()])
+
+
+class SearchTests(unittest.TestCase):
+    def test_pre_cancelled_search_returns_a_legal_move(self):
+        game = Game.from_setup(SAMPLE)
+        cancel_event = threading.Event()
+        cancel_event.set()
+
+        result = game.recommend(None, None, cancel_event=cancel_event, stop_at_reveal=False)
+
+        self.assertEqual(result.status, "limit")
+        self.assertIn("cancelled", result.note)
+        self.assertEqual(result.expanded, 0)
+        self.assertIn(result.first, [action for action, _ in game.legal()])
+        self.assertFalse(game.can_undo())
+
+    def test_cancellation_and_caps_return_the_best_multi_step_line(self):
+        game = endgame()
+        cancel_event = threading.Event()
+        updates = []
+
+        def stop_after_finding_a_run(progress):
+            updates.append(progress)
+            if progress.max_runs == 8:
+                cancel_event.set()
+
+        with patch("spider_gui_core.perf_counter", side_effect=count()):
+            stopped = game.recommend(
+                None, None, cancel_event=cancel_event, progress_callback=stop_after_finding_a_run,
+                stop_at_reveal=False,
+            )
+
+        self.assertEqual(stopped.status, "limit")
+        self.assertIn("cancelled", stopped.note)
+        self.assertGreater(len(stopped.plan), 1)
+        self.assertEqual(updates[-1].max_runs, 8)
+        self.assertEqual(updates[-1].expanded, stopped.expanded)
+        self.assertGreater(updates[-1].elapsed, 0)
+        capped = game.recommend(stopped.expanded, None, stop_at_reveal=False)
+        self.assertEqual(capped.status, "limit")
+        self.assertIn("node cap", capped.note)
+        self.assertEqual(capped.plan, stopped.plan)
+        with patch("spider_gui_core.perf_counter", side_effect=count()):
+            timed = game.recommend(None, updates[-1].elapsed, stop_at_reveal=False)
+        self.assertEqual(timed.status, "limit")
+        self.assertIn("time cap", timed.note)
+        self.assertEqual(timed.plan, stopped.plan)
+        self.assertFalse(game.can_undo())
+        for action in stopped.plan:
+            self.assertEqual(game.apply(action), [])
+        self.assertTrue(game.won)
 
 
 class CoveredCardTests(unittest.TestCase):
@@ -287,19 +344,18 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.app.game.stocks_remaining, 5)
 
     def test_deep_search_runs_in_background_and_reuses_plan_until_win(self):
-        piles = ((13, 12), (11, 10), (9, 8), (7, 6), (5, 4), (3,), (2,), (1,), (), ())
-        self.app.game = Game(Position(tuple((0, bytes(pile)) for pile in piles), 5, 7), Ledger())
+        self.app.game = endgame()
         search_started, release_search = threading.Event(), threading.Event()
         finished = tkinter.BooleanVar(master=self.root, value=False)
         calls = []
         original = Game.recommend
 
-        def recommend(game, node_cap=QUICK_NODES, seconds=QUICK_SECONDS):
+        def recommend(game, node_cap=QUICK_NODES, seconds=QUICK_SECONDS, **options):
             calls.append((node_cap, seconds, threading.current_thread()))
             search_started.set()
             if not release_search.wait(timeout=5):
                 raise RuntimeError("The Tk callback did not run")
-            return original(game, node_cap, seconds)
+            return original(game, node_cap, seconds, **options)
 
         original_finish = self.app._finish_advice
 
@@ -328,6 +384,59 @@ class GuiTests(unittest.TestCase):
             self.assertTrue(self.app.game.won)
             self.assertEqual(self.app.advice_var.get(), "Game won!")
             self.assertEqual(len(calls), 1)
+
+    def test_unlimited_search_shows_progress_and_stop_keeps_the_plan(self):
+        self.app.game = endgame()
+        original = Game.recommend
+        original_show_status = self.app._show_status
+        original_finish = self.app._finish_advice
+        updated = tkinter.BooleanVar(master=self.root, value=False)
+        finished = tkinter.BooleanVar(master=self.root, value=False)
+        calls = []
+
+        def recommend(game, node_cap, seconds, *, cancel_event, progress_callback, stop_at_reveal):
+            calls.append((node_cap, seconds, stop_at_reveal))
+
+            def pause_on_progress(progress):
+                if progress.max_runs != 8:
+                    return
+                progress_callback(progress)
+                if not cancel_event.wait(timeout=5):
+                    raise RuntimeError("Stop did not reach the worker")
+
+            return original(game, node_cap, seconds, cancel_event=cancel_event,
+                            progress_callback=pause_on_progress, stop_at_reveal=stop_at_reveal)
+
+        def show_status(progress=None):
+            original_show_status(progress)
+            if progress is not None and progress.max_runs == 8:
+                updated.set(True)
+
+        def finish(ticket, result):
+            original_finish(ticket, result)
+            if ticket == self.app._advice_id:
+                finished.set(True)
+
+        self.app._show_status = show_status
+        self.app._finish_advice = finish
+        with patch.object(Game, "recommend", recommend), patch("spider_gui_core.perf_counter", side_effect=count()):
+            self.app.unlimited_button.invoke()
+            timeout = self.root.after(3000, lambda: updated.set(True))
+            self.root.wait_variable(updated)
+            self.root.after_cancel(timeout)
+            self.assertEqual(calls, [(None, None, False)])
+            self.assertIn("nodes · max runs: 8", self.app.status_var.get())
+            self.assertTrue(self.app.stop_button.instate(["!disabled"]))
+            self.app.stop_button.invoke()
+            timeout = self.root.after(3000, lambda: finished.set(True))
+            self.root.wait_variable(finished)
+            self.root.after_cancel(timeout)
+
+        self.assertTrue(self.app.stop_button.instate(["disabled"]))
+        self.assertTrue(self.app.unlimited_button.instate(["!disabled"]))
+        self.assertIn("cancelled", self.app.note_var.get())
+        self.assertGreater(self.app.plan_list.size(), 1)
+        self.assertNotIn("Searching...", self.app.status_var.get())
 
 
     def _annotate(self, column, index, *cards):

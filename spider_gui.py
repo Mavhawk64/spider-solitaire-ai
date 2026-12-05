@@ -13,8 +13,8 @@ from dataclasses import replace
 from tkinter import filedialog, messagebox, ttk
 
 from spider_gui_core import (
-    DEEP_NODES, DEEP_SECONDS, RANK_TEXT, SUIT_NAMES, SUIT_SYMBOLS, TOTAL_RUNS,
-    Card, Game, Recommendation, SetupError, describe,
+    DEEP_NODES, DEEP_SECONDS, QUICK_NODES, QUICK_SECONDS, RANK_TEXT, SUIT_NAMES, SUIT_SYMBOLS, TOTAL_RUNS,
+    Card, Game, Recommendation, SearchProgress, SetupError, describe,
 )
 
 # Distinct fill/ink per suit so Clubs and Spades cannot be mixed up.
@@ -49,6 +49,7 @@ class SpiderApp:
         self.plan_lines: list[str] = []
         self._advice_id = 0
         self._results: queue.Queue = queue.Queue()
+        self._cancel_event: threading.Event | None = None
         self.strict_var = tk.BooleanVar(value=False)
         # Replaceable in tests: both return without opening native windows.
         self.picker = self._default_picker
@@ -106,8 +107,14 @@ class SpiderApp:
         self.undo_button.pack(side="left", padx=4)
         self.advise_button = ttk.Button(row, text="Re-advise", command=self.advise)
         self.advise_button.pack(side="left")
-        self.deep_button = ttk.Button(row, text="Deep Search", command=self.deep_search)
-        self.deep_button.pack(side="left", padx=4)
+        search_buttons = ttk.Frame(side)
+        search_buttons.pack(fill="x", pady=(0, 6))
+        self.deep_button = ttk.Button(search_buttons, text="Deep Search", command=self.deep_search)
+        self.deep_button.pack(side="left")
+        self.unlimited_button = ttk.Button(search_buttons, text="Unlimited", command=self.unlimited_search)
+        self.unlimited_button.pack(side="left", padx=4)
+        self.stop_button = ttk.Button(search_buttons, text="Stop", command=self.stop_search, state="disabled")
+        self.stop_button.pack(side="left")
         files = ttk.Frame(side)
         files.pack(fill="x", pady=(0, 6))
         ttk.Button(files, text="Save", command=self.save_game).pack(side="left")
@@ -143,7 +150,7 @@ class SpiderApp:
         return True
 
     def _show_game(self, game: Game):
-        self._advice_id += 1
+        self._invalidate_advice()
         self.game = game
         self.recommendation = Recommendation()
         self.strict_var.set(game.strict_stock)
@@ -184,7 +191,7 @@ class SpiderApp:
         return True
 
     def new_setup(self):
-        self._advice_id += 1
+        self._invalidate_advice()
         self.game = None
         self.play_frame.pack_forget()
         self.setup_frame.pack(fill="both", expand=True)
@@ -216,17 +223,25 @@ class SpiderApp:
                 self._draw_card(x, y, card, moving)
                 y += CARD_STEP
         canvas.update_idletasks()
-        self.status_var.set(
-            f"Stock rows remaining: {game.stocks_remaining}\n"
-            f"Completed runs: {game.completed_runs} / {TOTAL_RUNS}\n"
-            f"Hidden cards: {game.hidden_total}   Moves to undo: {len(game.history)}"
-        )
+        self._show_status()
         self.undo_button.state(["!disabled"] if game.can_undo() else ["disabled"])
         self.legal_list.delete(0, "end")
         self.legal_actions = []
         for action, _ in game.legal():
             self.legal_actions.append(action)
             self.legal_list.insert("end", describe(game.position, action))
+
+    def _show_status(self, progress: SearchProgress | None = None):
+        game = self.game
+        status = (
+            f"Stock rows remaining: {game.stocks_remaining}\n"
+            f"Completed runs: {game.completed_runs} / {TOTAL_RUNS}\n"
+            f"Hidden cards: {game.hidden_total}   Moves to undo: {len(game.history)}"
+        )
+        if progress is not None:
+            status += (f"\nSearching... {progress.expanded:,} nodes · "
+                       f"max runs: {progress.max_runs} · {progress.elapsed:.1f}s")
+        self.status_var.set(status)
 
     def _draw_hidden(self, x, y, known: Card | None):
         if known is None:
@@ -308,34 +323,60 @@ class SpiderApp:
     def deep_search(self):
         self.advise(deep=True)
 
-    def advise(self, sync: bool = False, *, deep: bool = False):
+    def unlimited_search(self):
+        self.advise(unlimited=True)
+
+    def stop_search(self):
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+            self.stop_button.state(["disabled"])
+            self.advice_var.set("Stopping...")
+
+    def _invalidate_advice(self):
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+            self._cancel_event = None
+        self._advice_id += 1
+
+    def advise(self, sync: bool = False, *, deep: bool = False, unlimited: bool = False):
         game = self.game
         if game is None:
             return
-        self._advice_id += 1
+        self._invalidate_advice()
         ticket = self._advice_id
+        cancel_event = self._cancel_event = threading.Event()
+        extended = deep or unlimited
         self.recommendation = Recommendation()
-        self.advice_var.set("Searching..." if deep else "Thinking...")
+        self.advice_var.set("Searching..." if extended else "Thinking...")
         self.note_var.set("")
         self.plan_list.delete(0, "end")
         self.plan_lines = []
         self.apply_button.state(["disabled"])
         self.advise_button.state(["disabled"])
-        self.deep_button.state(["disabled"] if deep else ["!disabled"])
+        can_start_extended = not extended and not game.pending and not game.won
+        self.deep_button.state(["!disabled"] if can_start_extended else ["disabled"])
+        self.unlimited_button.state(["!disabled"] if can_start_extended else ["disabled"])
+        self.stop_button.state(["disabled"] if sync else ["!disabled"])
         self.redraw()
+        self._show_status(SearchProgress(0, game.completed_runs, 0))
         # The search owns its ledger while Tk can edit or replace the live board.
         snapshot = Game(game.position, deepcopy(game.ledger), game.strict_stock, pending=list(game.pending))
+        results = self._results
+        node_cap = None if unlimited else (DEEP_NODES if deep else QUICK_NODES)
+        seconds = None if unlimited else (DEEP_SECONDS if deep else QUICK_SECONDS)
+
+        def report_progress(progress):
+            results.put((ticket, progress))
 
         def search():
-            if deep:
-                return snapshot.recommend(node_cap=DEEP_NODES, seconds=DEEP_SECONDS)
-            return snapshot.recommend()
+            return snapshot.recommend(
+                node_cap, seconds, cancel_event=cancel_event,
+                progress_callback=None if sync else report_progress, stop_at_reveal=not extended,
+            )
 
         if sync:
             self._finish_advice(ticket, search())
             return
-
-        results = self._results
 
         def work():
             try:
@@ -350,21 +391,30 @@ class SpiderApp:
         try:
             while True:
                 ticket, result = self._results.get_nowait()
-                self._finish_advice(ticket, result)
+                if isinstance(result, SearchProgress):
+                    if ticket == self._advice_id and self.game is not None:
+                        self._show_status(result)
+                else:
+                    self._finish_advice(ticket, result)
         except queue.Empty:
             pass
         self._poll_job = self.root.after(100, self._poll)
 
     def _cancel_poll(self, event):
         if event.widget is self.root:
+            self._invalidate_advice()
             self.root.after_cancel(self._poll_job)
 
     def _finish_advice(self, ticket, result: Recommendation):
         if ticket != self._advice_id or self.game is None:
             return
         game = self.game
+        self._cancel_event = None
+        self.stop_button.state(["disabled"])
         self.advise_button.state(["!disabled"])
-        self.deep_button.state(["!disabled"] if not game.pending and not game.won else ["disabled"])
+        search_state = ["!disabled"] if not game.pending and not game.won else ["disabled"]
+        self.deep_button.state(search_state)
+        self.unlimited_button.state(search_state)
         self.recommendation = result
         self.plan_list.delete(0, "end")
         self.plan_lines = game.plan_descriptions(result.plan) if result.plan else []
@@ -399,7 +449,7 @@ class SpiderApp:
         except ValueError as error:
             self.show_error("Cannot move", str(error))
             return
-        self._advice_id += 1
+        self._invalidate_advice()
         while game.pending:
             if not self.ask_reveal(game.pending[0]):
                 game.undo()  # cancelled: roll the move back
@@ -407,7 +457,9 @@ class SpiderApp:
                 return
         remaining = recommendation.plan[1:] if action == recommendation.first and not pending else ()
         if remaining:
-            result = replace(recommendation, plan=remaining, note=game.plan_note(remaining))
+            note = (f"{len(remaining)} steps remaining in the best line found."
+                    if recommendation.status == "limit" else game.plan_note(remaining))
+            result = replace(recommendation, plan=remaining, note=note)
             self._finish_advice(self._advice_id, result)
         elif game.won:
             self._finish_advice(self._advice_id, Recommendation(status="won", note="All eight runs completed."))
