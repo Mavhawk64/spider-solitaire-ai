@@ -295,12 +295,12 @@ class GuiTests(unittest.TestCase):
     def test_known_covered_card_drawn_distinctly(self):
         self.app.game.set_covered_card(0, 0, Card(9, 0))
         self.app.redraw()
-        dashed = [i for i in self.app.canvas.find_all()
-                  if self.app.canvas.type(i) == "rectangle" and self.app.canvas.itemcget(i, "dash")]
-        self.assertEqual(len(dashed), 1)
+        blue = [i for i in self.app.canvas.find_all()
+                if self.app.canvas.type(i) == "rectangle" and self.app.canvas.itemcget(i, "fill") == "#34495e"]
+        self.assertGreaterEqual(len(blue), 1)
         texts = [self.app.canvas.itemcget(i, "text") for i in self.app.canvas.find_all()
                  if self.app.canvas.type(i) == "text"]
-        self.assertIn("(9\u2667)", texts)
+        self.assertIn("9\u2667", texts)
 
 
 class LaunchSmokeTest(unittest.TestCase):

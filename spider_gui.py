@@ -185,11 +185,12 @@ class SpiderApp:
             self.canvas.create_rectangle(x, y, x + CARD_W, y + HID_H, fill="#34495e", outline="#9fb3c8")
             return
         style = SUIT_STYLE[known.suit]
-        # Peeked: still face down on the board, but dashed and tinted with the recorded card.
-        self.canvas.create_rectangle(x, y, x + CARD_W, y + HID_H, fill=style["bg"], outline=style["fg"],
-                                     dash=(4, 2), width=2)
-        self.canvas.create_text(x + CARD_W // 2, y + HID_H // 2, fill=style["fg"], font=("sans", 9, "italic bold"),
-                                text=f"({rank_label(known.rank)}{SUIT_SYMBOLS[known.suit]})")
+        # Peeked: still a blue card back, with the recorded value on a light plate in its suit colour.
+        self.canvas.create_rectangle(x, y, x + CARD_W, y + HID_H, fill="#34495e", outline="#9fb3c8")
+        cx, cy = x + CARD_W // 2, y + HID_H // 2
+        self.canvas.create_rectangle(cx - 17, y + 1, cx + 17, y + HID_H - 1, fill="#f4f8ff", outline="")
+        self.canvas.create_text(cx, cy, fill=style["fg"], font=("sans", 8, "bold"),
+                                text=f"{rank_label(known.rank)}{SUIT_SYMBOLS[known.suit]}")
 
     def hidden_slot_at(self, px, py):
         """(column, index) of the hidden slot under a canvas point, or None."""
@@ -406,6 +407,8 @@ class SpiderApp:
                 dialog.destroy()
             ttk.Button(buttons, text="Clear known card", command=clear).pack(side="left")
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.update_idletasks()
+        dialog.wait_visibility()
         dialog.grab_set()
         self.root.wait_window(dialog)
         return chosen["result"]
