@@ -29,6 +29,9 @@ SAMPLE_SETUP = """0 - AD10DKCAH7DAS8CKDJD3D
 4 - 5H3C9HAH8HKH6H4SAD3C
 5 - 6HJD6S4DQDKS9CQSQC5S"""
 CARD_W, CARD_H, CARD_STEP, COL_GAP = 74, 54, 26, 10
+HID_TOP, HID_STEP, HID_H = 28, 14, 13   # hidden-slot stack geometry
+EXPOSED_TOP = HID_TOP + 5 * HID_STEP + 6
+CLEAR = object()  # picker result meaning "forget the recorded card"
 
 
 def rank_label(rank: int) -> str:
@@ -78,6 +81,8 @@ class SpiderApp:
         width = 10 * (CARD_W + COL_GAP) + COL_GAP
         self.canvas = tk.Canvas(self.play_frame, width=width, height=560, bg="#1e5b3a", highlightthickness=0)
         self.canvas.grid(row=0, column=0, rowspan=2, sticky="nsew")
+        self.canvas.bind("<Button-1>", self._on_canvas_click)
+        self._picker_context = {"text": None, "allow_clear": False}
         side = ttk.Frame(self.play_frame, padding=(8, 0))
         side.grid(row=0, column=1, sticky="nsew")
         self.status_var = tk.StringVar()
@@ -151,10 +156,10 @@ class SpiderApp:
                 canvas.create_rectangle(x - 5, 2, x + CARD_W + 5, 556, outline=highlight, width=3)
             canvas.create_text(x + CARD_W // 2, 14, text=f"Column {column + 1}", fill="white", font=("sans", 10, "bold"))
             hidden = game.hidden_count(column)
-            canvas.create_rectangle(x, 28, x + CARD_W, 28 + 24, fill="#34495e", outline="#9fb3c8")
-            canvas.create_text(x + CARD_W // 2, 40, text=f"{hidden} hidden", fill="white", font=("sans", 10))
+            for idx in range(hidden):
+                self._draw_hidden(x, HID_TOP + idx * HID_STEP, game.covered_card(column, idx))
             cards = game.exposed(column)
-            y = 60
+            y = EXPOSED_TOP
             if not cards:
                 canvas.create_rectangle(x, y, x + CARD_W, y + CARD_H, outline="#9fb3c8", dash=(3, 3))
                 canvas.create_text(x + CARD_W // 2, y + CARD_H // 2, text="empty", fill="#9fb3c8")
@@ -174,6 +179,67 @@ class SpiderApp:
         for action, _ in game.legal():
             self.legal_actions.append(action)
             self.legal_list.insert("end", describe(game.position, action))
+
+    def _draw_hidden(self, x, y, known: Card | None):
+        if known is None:
+            self.canvas.create_rectangle(x, y, x + CARD_W, y + HID_H, fill="#34495e", outline="#9fb3c8")
+            return
+        style = SUIT_STYLE[known.suit]
+        # Peeked: still face down on the board, but dashed and tinted with the recorded card.
+        self.canvas.create_rectangle(x, y, x + CARD_W, y + HID_H, fill=style["bg"], outline=style["fg"],
+                                     dash=(4, 2), width=2)
+        self.canvas.create_text(x + CARD_W // 2, y + HID_H // 2, fill=style["fg"], font=("sans", 9, "italic bold"),
+                                text=f"({rank_label(known.rank)}{SUIT_SYMBOLS[known.suit]})")
+
+    def hidden_slot_at(self, px, py):
+        """(column, index) of the hidden slot under a canvas point, or None."""
+        if self.game is None:
+            return None
+        column, rem = divmod(px - COL_GAP, CARD_W + COL_GAP)
+        if not 0 <= column < 10 or rem > CARD_W:
+            return None
+        index, rem = divmod(py - HID_TOP, HID_STEP)
+        if py < HID_TOP or rem >= HID_H or index >= self.game.hidden_count(column):
+            return None
+        return column, index
+
+    def _on_canvas_click(self, event):
+        slot = self.hidden_slot_at(event.x, event.y)
+        if slot is not None:
+            self.annotate_hidden(*slot)
+
+    def annotate_hidden(self, column: int, index: int) -> bool:
+        """Record, update or clear the known value of a hidden slot. False if nothing changed."""
+        game = self.game
+        if game is None or not 0 <= index < game.hidden_count(column):
+            return False
+        existing = game.covered_card(column, index)
+        self._picker_context = {
+            "text": f"Hidden card {index + 1} in column {column + 1}. Which card is it?",
+            "allow_clear": existing is not None,
+        }
+        try:
+            while True:
+                card = self.picker(column)
+                if card is None:
+                    return False
+                if card is CLEAR:
+                    game.set_covered_card(column, index, None)
+                    break
+                if not self.confirm(f"Confirm hidden card: {card.text()} ({SUIT_NAMES[card.suit]}) "
+                                    f"at slot {index + 1} of column {column + 1}?"):
+                    continue
+                try:
+                    game.set_covered_card(column, index, card)
+                except ValueError as error:
+                    self.show_error("Impossible card", str(error))
+                    continue
+                break
+        finally:
+            self._picker_context = {"text": None, "allow_clear": False}
+        self.redraw()
+        self.advise()
+        return True
 
     def _draw_card(self, x, y, card: Card, moving: bool):
         style = SUIT_STYLE[card.suit]
@@ -287,11 +353,12 @@ class SpiderApp:
     # ---- card picker --------------------------------------------------
     def _default_picker(self, column: int):
         dialog = tk.Toplevel(self.root)
-        dialog.title(f"Revealed card in column {column + 1}")
+        context = self._picker_context
+        dialog.title(f"Card in column {column + 1}")
         dialog.transient(self.root)
         chosen = {"rank": None, "suit": None, "result": None}
         label = tk.StringVar(value="Pick rank and suit")
-        ttk.Label(dialog, text=f"Column {column + 1} flipped a hidden card. Which card is it?",
+        ttk.Label(dialog, text=context["text"] or f"Column {column + 1} flipped a hidden card. Which card is it?",
                   padding=6).pack()
         ranks = ttk.Frame(dialog, padding=4)
         ranks.pack()
@@ -331,7 +398,13 @@ class SpiderApp:
         ok = ttk.Button(buttons, text="Next: confirm", command=done)
         ok.state(["disabled"])
         ok.pack(side="left")
-        ttk.Button(buttons, text="Cancel move", command=dialog.destroy).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Cancel" if context["text"] else "Cancel move",
+                   command=dialog.destroy).pack(side="left", padx=4)
+        if context["allow_clear"]:
+            def clear():
+                chosen["result"] = CLEAR
+                dialog.destroy()
+            ttk.Button(buttons, text="Clear known card", command=clear).pack(side="left")
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
         dialog.grab_set()
         self.root.wait_window(dialog)

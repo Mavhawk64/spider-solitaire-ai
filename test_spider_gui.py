@@ -5,7 +5,7 @@ import sys
 import unittest
 
 from spider_gui_core import (
-    Action, Card, Game, SetupError, describe, parse_setup,
+    Action, Card, Game, SetupError, describe, encode, parse_setup,
 )
 
 try:
@@ -89,6 +89,45 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(first.plan, again.plan)
         self.assertEqual(first.status, "plan")
         self.assertIn(first.first, [action for action, _ in self.game.legal()])
+
+
+class CoveredCardTests(unittest.TestCase):
+    def test_record_update_clear_in_ledger_only(self):
+        game = Game.from_setup(SAMPLE)
+        exposed = [game.exposed(c) for c in range(10)]
+        game.set_covered_card(1, 3, Card(9, 0))
+        self.assertEqual(game.ledger.covered_cards[(1, 3)], encode(9, 0))
+        game.set_covered_card(1, 3, Card(9, 2))
+        self.assertEqual(game.ledger.covered_cards[(1, 3)], encode(9, 2))
+        self.assertEqual([game.exposed(c) for c in range(10)], exposed)
+        game.set_covered_card(1, 3, None)
+        self.assertEqual(game.ledger.covered_cards, {})
+        game.set_covered_card(1, 3, None)  # clearing nothing is fine
+
+    def test_rejects_bad_slot_and_third_copy_keeping_old_value(self):
+        game = Game.from_setup(SAMPLE)
+        with self.assertRaises(ValueError):
+            game.set_covered_card(1, 5, Card(9, 0))  # column 2 has only 5 hidden (0-4)
+        game.set_covered_card(1, 0, Card(9, 0))
+        with self.assertRaisesRegex(ValueError, "already accounted"):
+            game.set_covered_card(1, 0, Card(4, 2))
+        self.assertEqual(game.covered_card(1, 0), Card(9, 0))
+
+    def test_recorded_card_is_used_when_flipping_and_by_advisor(self):
+        game = Game.from_setup(SAMPLE)
+        game.set_covered_card(1, 4, Card(9, 0))
+        move = Action("move", 1, 8, 1)  # empties column 2; hidden top is slot 4
+        self.assertEqual(game.apply(move), [])
+        self.assertEqual(game.exposed(1), (Card(9, 0),))
+        # Advice reflects the knowledge: the search sees the 9C under column 2.
+        game.undo()
+        known = game.recommend()
+        self.assertEqual(known.status, "plan")
+        plan = known.plan
+        blank = Game.from_setup(SAMPLE)
+        self.assertNotEqual(game.ledger.covered_cards, blank.ledger.covered_cards)
+        self.assertEqual(known.plan, game.recommend().plan)  # still deterministic
+        self.assertIn(plan[0], [a for a, _ in game.legal()])
 
 
 class RevealMemoryTests(unittest.TestCase):
@@ -190,6 +229,78 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.app.game.stocks_remaining, 4)
         self.app.undo()
         self.assertEqual(self.app.game.stocks_remaining, 5)
+
+
+    def _annotate(self, column, index, *cards):
+        from spider_gui import CLEAR
+        picks = list(cards)
+        self.app.picker = lambda c: picks.pop(0) if picks else CLEAR
+        self.app.confirm = lambda text: True
+        self.app.advise = lambda sync=False: None
+        return self.app.annotate_hidden(column, index)
+
+    def test_click_hidden_slot_records_updates_and_clears(self):
+        game = self.app.game
+        before = [game.exposed(c) for c in range(10)]
+        self.assertTrue(self._annotate(2, 1, Card(9, 0)))
+        self.assertEqual(game.ledger.covered_cards[(2, 1)], encode(9, 0))
+        self.assertEqual(game.covered_card(2, 1), Card(9, 0))
+        self.assertEqual([game.exposed(c) for c in range(10)], before)
+        self.assertEqual(game.hidden_total, 44)
+        self.assertTrue(self._annotate(2, 1, Card(9, 2)))  # update
+        self.assertEqual(game.ledger.covered_cards[(2, 1)], encode(9, 2))
+        self.assertTrue(self._annotate(2, 1))  # picker returns CLEAR
+        self.assertNotIn((2, 1), game.ledger.covered_cards)
+
+    def test_cancel_and_rejected_confirmation_change_nothing(self):
+        self.app.picker = lambda c: None
+        self.assertFalse(self.app.annotate_hidden(0, 0))
+        self.assertEqual(self.app.game.ledger.covered_cards, {})
+        self.app.picker = lambda c: Card(9, 0)
+        self.app.confirm = lambda t: False
+        seq = iter([Card(9, 0), None])
+        self.app.picker = lambda c: next(seq)
+        self.assertFalse(self.app.annotate_hidden(0, 0))
+        self.assertEqual(self.app.game.ledger.covered_cards, {})
+
+    def test_impossible_third_copy_is_rejected_then_cancellable(self):
+        errors = []
+        seq = iter([Card(4, 2), None])  # 4S is already in the setup twice
+        self.app.picker = lambda c: next(seq)
+        self.app.confirm = lambda t: True
+        self.app.show_error = lambda title, text: errors.append(text)
+        self.assertFalse(self.app.annotate_hidden(0, 0))
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(self.app.game.ledger.covered_cards, {})
+
+    def test_annotation_refreshes_display_and_advice(self):
+        calls = []
+        self.app.picker = lambda c: Card(9, 0)
+        self.app.confirm = lambda t: True
+        self.app.advise = lambda sync=False: calls.append(sync)
+        redraws = []
+        original = self.app.redraw
+        self.app.redraw = lambda: (redraws.append(1), original())
+        self.assertTrue(self.app.annotate_hidden(1, 4))
+        self.assertEqual(calls, [False])
+        self.assertTrue(redraws)
+
+    def test_canvas_hit_test_maps_points_to_slots(self):
+        from spider_gui import CARD_W, COL_GAP, HID_STEP, HID_TOP
+        x = COL_GAP + 3 * (CARD_W + COL_GAP) + 5
+        self.assertEqual(self.app.hidden_slot_at(x, HID_TOP + 2 * HID_STEP + 2), (3, 2))
+        self.assertIsNone(self.app.hidden_slot_at(x, HID_TOP + 5 * HID_STEP + 2))  # past 5 hidden... col 3 has 5
+        self.assertIsNone(self.app.hidden_slot_at(2, 2))
+
+    def test_known_covered_card_drawn_distinctly(self):
+        self.app.game.set_covered_card(0, 0, Card(9, 0))
+        self.app.redraw()
+        dashed = [i for i in self.app.canvas.find_all()
+                  if self.app.canvas.type(i) == "rectangle" and self.app.canvas.itemcget(i, "dash")]
+        self.assertEqual(len(dashed), 1)
+        texts = [self.app.canvas.itemcget(i, "text") for i in self.app.canvas.find_all()
+                 if self.app.canvas.type(i) == "text"]
+        self.assertIn("(9\u2667)", texts)
 
 
 class LaunchSmokeTest(unittest.TestCase):

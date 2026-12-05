@@ -236,6 +236,32 @@ class Game:
             index for index, (cov, cards) in enumerate(resolved.columns) if cov and not cards
         ]
 
+    def covered_card(self, column: int, index: int) -> Card | None:
+        """The recorded value of hidden slot ``index`` (0 = deepest) in ``column``, if known."""
+        code = self.ledger.covered_cards.get((column, index))
+        return None if code is None else card_from_code(code)
+
+    def set_covered_card(self, column: int, index: int, card: Card | None):
+        """Record, update or (card=None) clear what a still-covered slot holds.
+
+        The board's exposed cards are untouched; only the Ledger learns the value.
+        """
+        if not 0 <= column < len(self.position.columns):
+            raise ValueError(f"No column {column + 1}")
+        if not 0 <= index < self.hidden_count(column):
+            raise ValueError(f"Column {column + 1} has no hidden card at slot {index + 1}")
+        key = (column, index)
+        if card is None:
+            self.ledger.covered_cards.pop(key, None)
+            return
+        code = encode(card.rank, card.suit)
+        previous = self.ledger.covered_cards.pop(key, None)
+        if self.copies_known(card) >= COPIES_PER_CARD:
+            if previous is not None:
+                self.ledger.covered_cards[key] = previous
+            raise ValueError(f"All {COPIES_PER_CARD} copies of {card.text()} are already accounted for")
+        self.ledger.covered_cards[key] = code
+
     def can_undo(self) -> bool:
         return bool(self.history)
 
