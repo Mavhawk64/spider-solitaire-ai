@@ -23,9 +23,13 @@ while not game.has_won():
         elif play == "e" or play == "^c":
             break
         elif play == "m":
-            col1 = int(input("Enter the source column: "))
-            col2 = int(input("Enter the target column: "))
-            bundle = int(input("Enter the bundle length: "))
+            try:
+                col1 = int(input("Enter the source column: "))
+                col2 = int(input("Enter the target column: "))
+                bundle = int(input("Enter the bundle length: "))
+            except ValueError:
+                print("Invalid input. Column indices and bundle length must be integers.")
+                continue
             if game.move_bundle(col1, col2, bundle):
                 print("\nMove successful.")
             else:

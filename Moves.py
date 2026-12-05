@@ -2,7 +2,9 @@ from typing import List
 
 
 class Move(object):
-    def __init__(self, move_type: str, source: int, target: int, bundle_length: int):
+    def __init__(
+        self, move_type: str, source: int, target: int, bundle_length: int | None = None
+    ):
         self.move_type = move_type
         self.source = source
         self.target = target
@@ -15,8 +17,8 @@ class Move(object):
 
 
 class Moves(object):
-    def __init__(self, moves: List[Move] = []):
-        self.moves = moves
+    def __init__(self, moves: List[Move] | None = None):
+        self.moves = [] if moves is None else list(moves)
 
     def append(self, move: Move):
         self.moves.append(move)

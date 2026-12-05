@@ -1,4 +1,4 @@
-import copy
+from numbers import Integral
 from typing import List
 
 from bcolors import *
@@ -8,6 +8,8 @@ from Moves import Move, Moves
 
 
 class SpiderSolitaire:
+    MAX_MOVABLE_CARDS = 12  # A completed 13-card run is removed automatically.
+
     class RewardState:
         def __init__(
             self,
@@ -24,6 +26,7 @@ class SpiderSolitaire:
             self.maximized_card_exposure_before_new_deal = (
                 maximized_card_exposure_before_new_deal
             )
+            self.undid_stock_draw = False
 
     def __init__(
         self, suits: int = 4, seed: int | float | str | bytes | bytearray | None = None
@@ -36,7 +39,6 @@ class SpiderSolitaire:
         self.completed_sets = 0
         self.undo_count = 0
         self.undo_from_stock_count = 0
-        self.just_drew = False
         self.move_count = 0
         self.suits = suits
         self.seed = seed
@@ -63,7 +65,7 @@ class SpiderSolitaire:
         moves = Moves()
         for i in range(10):
             for j in range(10):
-                for k in range(1, 13):
+                for k in range(1, self.MAX_MOVABLE_CARDS + 1):
                     if i != j:
                         moves.append(Move("move", i, j, k))
         moves.append(Move("draw", -1, -1, -1))
@@ -75,38 +77,51 @@ class SpiderSolitaire:
         for i in range(10):
             for _ in range(6 if i < 4 else 5):
                 card = self.deck.cards.pop()
-                self.tableau[i].append(card)  # Start with blank cards
+                self.tableau[i].append(card)
         # Turn the top card of each column face up.
         for column in self.tableau:
             if column:
                 column[-1].turn_face_up()
 
     def save_state(self):
-        """
-        Save a snapshot of the current game state.
-        This snapshot includes the tableau, the deck, draw count, stuck moves, and reward state.
-        """
+        """Save reversible board state before applying an action."""
         snapshot = {
-            "tableau": copy.deepcopy(self.tableau),
-            "deck": copy.deepcopy(self.deck.cards),
+            "tableau": [
+                [(card, card.face_up) for card in column] for column in self.tableau
+            ],
+            "deck": [(card, card.face_up, card.known) for card in self.deck.cards],
             "draw_count": self.draw_count,
             "stuck_moves": self.stuck_moves,
             "completed_sets": self.completed_sets,
-            "undo_count": self.undo_count,
-            "undo_from_stock_count": self.undo_from_stock_count,
             "latest_move": self.latest_move,
         }
         self.state_history.append(snapshot)
         self.reward_state = self.RewardState()
 
     def restore_state(self, snapshot: dict):
-        """Restore the game state from a snapshot (refreshes reward_state to prevent undo spam)."""
-        self.tableau = snapshot["tableau"]
-        self.deck.cards = snapshot["deck"]
+        """Restore card locations and visibility while retaining tableau knowledge."""
+        self.tableau = []
+        for saved_column in snapshot["tableau"]:
+            column = []
+            for card, face_up in saved_column:
+                card.face_up = face_up
+                column.append(card)
+            self.tableau.append(column)
+
+        self.deck.cards = []
+        for card, face_up, known in snapshot["deck"]:
+            card.face_up = face_up
+            card.known = known
+            self.deck.cards.append(card)
         self.draw_count = snapshot["draw_count"]
         self.stuck_moves = snapshot["stuck_moves"]
+        self.completed_sets = snapshot["completed_sets"]
         self.reward_state = self.RewardState()
         self.latest_move = snapshot["latest_move"]
+
+    @property
+    def just_drew(self) -> bool:
+        return self.latest_move is not None and self.latest_move.move_type == "draw"
 
     def can_undo(self) -> bool:
         """Check if there are any saved states to undo."""
@@ -124,41 +139,20 @@ class SpiderSolitaire:
         if not self.state_history:
             print("No moves to undo.")
             return False
-        # Pop the last snapshot and restore it.
-        known_tableau = copy.deepcopy(self.tableau)
-        last_move = copy.deepcopy(self.latest_move)
-        snapshot = self.state_history.pop()
-        self.restore_state(snapshot)
-
-        # we need to set any cards that were flipped to known
-        if last_move is not None and last_move.move_type == "move":
-            for j in range(
-                min(
-                    len(known_tableau[last_move.source]),
-                    len(self.tableau[last_move.source]),
-                )
-            ):
-                if (
-                    known_tableau[last_move.source][j].face_up
-                    != self.tableau[last_move.source][j].face_up
-                ):
-                    self.tableau[last_move.source][j].known = True
+        undid_stock_draw = self.just_drew
+        self.restore_state(self.state_history.pop())
+        self.reward_state.undid_stock_draw = undid_stock_draw
 
         self.undo_count += 1
-        if self.just_drew:
+        if undid_stock_draw:
             self.undo_from_stock_count += 1
-            self.just_drew = False
         self.move_count += 1
         return True
 
     def draw_cards(self) -> bool:
-        """Draw one card for each column if available.
-        Note: This method does not call save_state() internally.
-        The calling code should call save_state() before drawing if an undo is desired.
-        """
-        if len(self.deck.cards) < 10:
+        """Save the board and deal one card to each column, including empty columns."""
+        if not self.can_draw():
             print("Not enough cards in the deck to draw.")
-            self.draw_count += 1
             return False
         self.save_state()
         for column in self.tableau:
@@ -167,7 +161,7 @@ class SpiderSolitaire:
                 card.turn_face_up()
                 column.append(card)
         self.remove_complete_sets()
-        self.just_drew = True
+        self.draw_count += 1
         self.move_count += 1
         self.latest_move = Move("draw", -1, -1, -1)
         return True
@@ -186,7 +180,7 @@ class SpiderSolitaire:
 
     def get_possible_moves(self) -> Moves:
         """Find all possible valid moves in the current game state."""
-        moves = Moves([])
+        moves = Moves()
 
         # Check for valid card movements
         for i, column in enumerate(self.tableau):
@@ -201,7 +195,7 @@ class SpiderSolitaire:
                         moves.append(Move("move", i, j, len(bundle)))
 
         # Check if a draw is possible
-        if len(self.deck.cards) >= 10:
+        if self.can_draw():
             moves.append(Move("draw", -1, -1, -1))
 
         # Check if undo is possible
@@ -216,38 +210,56 @@ class SpiderSolitaire:
         A bundle is a sequence of face-up cards in descending order and of the same suit.
         """
         bundles: List[List[Card]] = []
-        for i in range(len(column) - 1, -1, -1):
-            if not (
-                column[i].face_up
-                and (i == len(column) - 1 or column[i].rank == column[i + 1].rank + 1)
-                and (i == len(column) - 1 or column[i].suit == column[i + 1].suit)
-            ):
+        for length in range(1, min(len(column), self.MAX_MOVABLE_CARDS) + 1):
+            bundle = column[-length:]
+            if not self.is_suited_sequence(bundle):
                 break
-            bundles.append(column[i:])
+            bundles.append(bundle)
         return bundles
+
+    @staticmethod
+    def is_suited_sequence(cards: List[Card]) -> bool:
+        return bool(cards) and all(card.face_up for card in cards) and all(
+            upper.suit == lower.suit and upper.rank == lower.rank + 1
+            for upper, lower in zip(cards, cards[1:])
+        )
 
     def can_move_bundle(self, bundle: List[Card], target_column: List[Card]) -> bool:
         """
         Check if a bundle can be moved to the target column.
         """
-        if not bundle or not all(card.suit == bundle[0].suit for card in bundle):
+        if not self.is_suited_sequence(bundle) or len(bundle) > self.MAX_MOVABLE_CARDS:
             return False
-        if not target_column or len(target_column) == 0:
-            return True
-        return bundle[0].rank == target_column[-1].rank - 1
+        return not target_column or (
+            target_column[-1].face_up and target_column[-1].rank == bundle[0].rank + 1
+        )
 
     def move_bundle(
-        self, source_column_index: int, target_column_index: int, bundle_length: int
+        self,
+        source_column_index: int,
+        target_column_index: int,
+        bundle_length: int | None = None,
     ) -> bool:
-        """
-        Move a bundle from the source column to the target column.
-        Note: Do not call save_state() inside this method. The calling code should
-        have saved the state before invoking this move.
-        """
+        """Save the board and move a legal bundle between tableau columns."""
+        if not all(
+            isinstance(value, Integral) and not isinstance(value, bool)
+            for value in (source_column_index, target_column_index, bundle_length)
+        ):
+            print("Invalid move: Column indices and bundle length must be integers.")
+            return False
+        column_count = len(self.tableau)
+        if not (
+            0 <= source_column_index < column_count
+            and 0 <= target_column_index < column_count
+            and source_column_index != target_column_index
+        ):
+            print("Invalid move: Choose two distinct tableau columns.")
+            return False
+
         source_column = self.tableau[source_column_index]
         target_column = self.tableau[target_column_index]
 
-        if not source_column or len(source_column) < bundle_length:
+        if not 1 <= bundle_length <= len(source_column):
             print("Invalid move: No such bundle in the source column.")
             return False
 
@@ -255,9 +267,8 @@ class SpiderSolitaire:
         if self.can_move_bundle(bundle, target_column):
             self.save_state()
             self.tableau[source_column_index] = source_column[:-bundle_length]
-            self.tableau[target_column_index].extend(bundle)
+            target_column.extend(bundle)
             self.remove_complete_sets()
-            self.just_drew = False
             self.move_count += 1
             self.latest_move = Move(
                 "move", source_column_index, target_column_index, bundle_length
@@ -272,12 +283,11 @@ class SpiderSolitaire:
         Also, flip the next card in a column if it is face down.
         Note: Automatic flips and removals are not separately saved; they are part of the move.
         """
-        for idx, column in enumerate(self.tableau):
-            if len(column) >= 13:
-                if self.is_complete_set(column[-13:]):
-                    del column[-13:]
-                    self.reward_state.built_sequence = True
-                    self.completed_sets += 1
+        for column in self.tableau:
+            while len(column) >= 13 and self.is_complete_set(column[-13:]):
+                del column[-13:]
+                self.reward_state.built_sequence = True
+                self.completed_sets += 1
             if column and not column[-1].face_up:
                 column[-1].turn_face_up()
                 self.reward_state.exposed_hidden_card = True
@@ -288,14 +298,7 @@ class SpiderSolitaire:
         """
         Check if the given 13 cards form a complete set (King to Ace) of the same suit.
         """
-        if len(cards) != 13:
-            return False
-        expected_rank = 13  # Start from King.
-        for card in cards:
-            if card.rank != expected_rank or card.suit != cards[0].suit:
-                return False
-            expected_rank -= 1
-        return expected_rank == 0
+        return len(cards) == 13 and cards[0].rank == 13 and self.is_suited_sequence(cards)
 
     def show_bundles(self):
         """Display all movable bundles in each column."""
@@ -309,11 +312,8 @@ class SpiderSolitaire:
             print()
 
     def has_won(self) -> bool:
-        """Check if the player has won the game (all columns empty)."""
-        for column in self.tableau:
-            if len(column) > 0:
-                return False
-        return True
+        """Check for eight completed runs and no cards left to play."""
+        return self.completed_sets == 8 and not self.deck.cards and not any(self.tableau)
 
     def get_reward(self, move: Move) -> int:
         """
@@ -332,7 +332,7 @@ class SpiderSolitaire:
             reward += 130
         if move.move_type == "undo":
             reward -= 5
-            if self.just_drew:
+            if self.reward_state.undid_stock_draw:
                 reward -= 100
         if self.has_won():
             reward += 1e6 / self.move_count
@@ -344,13 +344,15 @@ class SpiderSolitaire:
         Returns the reward and a boolean indicating if the game is over.
         """
         if move.move_type == "move":
-            self.move_bundle(move.source, move.target, move.bundle_length)
-        elif move.move_type == "draw" and self.can_draw():
-            self.draw_cards()
-        elif move.move_type == "undo" and self.can_undo():
-            self.undo()
+            applied = self.move_bundle(move.source, move.target, move.bundle_length)
+        elif move.move_type == "draw":
+            applied = self.draw_cards()
+        elif move.move_type == "undo":
+            applied = self.undo()
         else:
-            raise ValueError("Invalid move type.")  # Should never reach this point.
+            raise ValueError("Invalid move type.")
+        if not applied:
+            raise ValueError(f"Illegal action: {move}")
         return self.get_reward(move), self.has_won()
 
     def display_board(self):
