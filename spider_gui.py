@@ -8,11 +8,13 @@ import argparse
 import queue
 import threading
 import tkinter as tk
-from tkinter import messagebox, ttk
+from copy import deepcopy
+from dataclasses import replace
+from tkinter import filedialog, messagebox, ttk
 
 from spider_gui_core import (
-    RANK_TEXT, SUIT_NAMES, SUIT_SYMBOLS, TOTAL_RUNS, Card, Game, Recommendation,
-    SetupError, card_from_code, describe,
+    DEEP_NODES, DEEP_SECONDS, RANK_TEXT, SUIT_NAMES, SUIT_SYMBOLS, TOTAL_RUNS,
+    Card, Game, Recommendation, SetupError, describe,
 )
 
 # Distinct fill/ink per suit so Clubs and Spades cannot be mixed up.
@@ -46,7 +48,6 @@ class SpiderApp:
         self.recommendation = Recommendation()
         self.plan_lines: list[str] = []
         self._advice_id = 0
-        self._busy = False
         self._results: queue.Queue = queue.Queue()
         self.strict_var = tk.BooleanVar(value=False)
         # Replaceable in tests: both return without opening native windows.
@@ -54,7 +55,8 @@ class SpiderApp:
         self.confirm = lambda text: messagebox.askyesno("Confirm revealed card", text, parent=self.root)
         self.show_error = lambda title, text: messagebox.showerror(title, text, parent=self.root)
         self._build()
-        self.root.after(100, self._poll)
+        self._poll_job = self.root.after(100, self._poll)
+        self.root.bind("<Destroy>", self._cancel_poll, add="+")
 
     # ---- layout -------------------------------------------------------
     def _build(self):
@@ -71,6 +73,7 @@ class SpiderApp:
         buttons.pack(fill="x")
         ttk.Button(buttons, text="Start", command=self.start).pack(side="left")
         ttk.Button(buttons, text="Load sample", command=self.load_sample).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Load", command=self.load_game).pack(side="left")
         ttk.Checkbutton(
             buttons, text="Strict stock (no deal with an empty column)", variable=self.strict_var,
         ).pack(side="left", padx=8)
@@ -101,8 +104,15 @@ class SpiderApp:
         self.apply_button.pack(side="left")
         self.undo_button = ttk.Button(row, text="Undo", command=self.undo)
         self.undo_button.pack(side="left", padx=4)
-        ttk.Button(row, text="Re-advise", command=self.advise).pack(side="left")
-        ttk.Button(row, text="New setup", command=self.new_setup).pack(side="left", padx=4)
+        self.advise_button = ttk.Button(row, text="Re-advise", command=self.advise)
+        self.advise_button.pack(side="left")
+        self.deep_button = ttk.Button(row, text="Deep Search", command=self.deep_search)
+        self.deep_button.pack(side="left", padx=4)
+        files = ttk.Frame(side)
+        files.pack(fill="x", pady=(0, 6))
+        ttk.Button(files, text="Save", command=self.save_game).pack(side="left")
+        ttk.Button(files, text="Load", command=self.load_game).pack(side="left", padx=4)
+        ttk.Button(files, text="New setup", command=self.new_setup).pack(side="left")
         ttk.Label(side, text="Planned moveset (double-click applies the first)").pack(anchor="w")
         self.plan_list = tk.Listbox(side, height=6, width=38, font=("monospace", 10), exportselection=False)
         self.plan_list.pack(fill="x")
@@ -124,15 +134,53 @@ class SpiderApp:
     def start(self, text: str | None = None):
         text = self.setup_text.get("1.0", "end") if text is None else text
         try:
-            self.game = Game.from_setup(text, strict_stock=self.strict_var.get())
+            game = Game.from_setup(text, strict_stock=self.strict_var.get())
         except SetupError as error:
             self.setup_error.config(text=str(error))
             return False
         self.setup_error.config(text="")
+        self._show_game(game)
+        return True
+
+    def _show_game(self, game: Game):
+        self._advice_id += 1
+        self.game = game
+        self.recommendation = Recommendation()
+        self.strict_var.set(game.strict_stock)
         self.setup_frame.pack_forget()
         self.play_frame.pack(fill="both", expand=True)
         self.redraw()
+        while game.pending:
+            if not self.ask_reveal(game.pending[0]):
+                game.undo()
+                break
         self.advise()
+
+    def save_game(self):
+        if self.game is None:
+            return False
+        path = filedialog.asksaveasfilename(
+            parent=self.root, defaultextension=".json", filetypes=[("Spider save", "*.json")],
+        )
+        if not path:
+            return False
+        try:
+            self.game.save(path)
+        except OSError as error:
+            self.show_error("Cannot save game", str(error))
+            return False
+        return True
+
+    def load_game(self):
+        path = filedialog.askopenfilename(parent=self.root, filetypes=[("Spider save", "*.json")])
+        if not path:
+            return False
+        try:
+            game = Game.load(path)
+        except (OSError, ValueError) as error:
+            self.show_error("Cannot load game", str(error))
+            return False
+        self._show_game(game)
         return True
 
     def new_setup(self):
@@ -257,41 +305,66 @@ class SpiderApp:
         )
 
     # ---- advice -------------------------------------------------------
-    def advise(self, sync: bool = False):
+    def deep_search(self):
+        self.advise(deep=True)
+
+    def advise(self, sync: bool = False, *, deep: bool = False):
         game = self.game
         if game is None:
             return
         self._advice_id += 1
         ticket = self._advice_id
         self.recommendation = Recommendation()
-        self.advice_var.set("thinking...")
+        self.advice_var.set("Searching..." if deep else "Thinking...")
         self.note_var.set("")
+        self.plan_list.delete(0, "end")
+        self.plan_lines = []
         self.apply_button.state(["disabled"])
-        self._busy = not sync
+        self.advise_button.state(["disabled"])
+        self.deep_button.state(["disabled"] if deep else ["!disabled"])
+        self.redraw()
+        # The search owns its ledger while Tk can edit or replace the live board.
+        snapshot = Game(game.position, deepcopy(game.ledger), game.strict_stock, pending=list(game.pending))
+
+        def search():
+            if deep:
+                return snapshot.recommend(node_cap=DEEP_NODES, seconds=DEEP_SECONDS)
+            return snapshot.recommend()
+
         if sync:
-            self._finish_advice(ticket, game.recommend())
+            self._finish_advice(ticket, search())
             return
-        # Search runs off the UI thread on a copy of the memory it needs.
+
+        results = self._results
+
         def work():
-            self._results.put((ticket, game.recommend()))
+            try:
+                result = search()
+            except Exception as error:
+                result = Recommendation(note=f"Search failed: {error}")
+            results.put((ticket, result))
+
         threading.Thread(target=work, daemon=True).start()
 
     def _poll(self):
         try:
             while True:
                 ticket, result = self._results.get_nowait()
-                if ticket == self._advice_id and self.game is not None:
-                    self._finish_advice(ticket, result)
+                self._finish_advice(ticket, result)
         except queue.Empty:
             pass
-        try:
-            self.root.after(100, self._poll)
-        except tk.TclError:
-            pass
+        self._poll_job = self.root.after(100, self._poll)
+
+    def _cancel_poll(self, event):
+        if event.widget is self.root:
+            self.root.after_cancel(self._poll_job)
 
     def _finish_advice(self, ticket, result: Recommendation):
+        if ticket != self._advice_id or self.game is None:
+            return
         game = self.game
-        self._busy = False
+        self.advise_button.state(["!disabled"])
+        self.deep_button.state(["!disabled"] if not game.pending and not game.won else ["disabled"])
         self.recommendation = result
         self.plan_list.delete(0, "end")
         self.plan_lines = game.plan_descriptions(result.plan) if result.plan else []
@@ -301,6 +374,7 @@ class SpiderApp:
             self.advice_var.set(self.plan_lines[0])
             self.apply_button.state(["!disabled"])
         else:
+            self.apply_button.state(["disabled"])
             self.advice_var.set({"won": "Game won!", "deadlock": "Deadlock - press Undo"}.get(result.status, "-"))
         self.note_var.set(result.note)
         self.redraw()
@@ -317,19 +391,28 @@ class SpiderApp:
 
     def play(self, action):
         game = self.game
-        if self._busy:
+        if game is None:
             return
+        recommendation = self.recommendation
         try:
             pending = game.apply(action)
         except ValueError as error:
             self.show_error("Cannot move", str(error))
             return
-        for column in pending:
-            if not self.ask_reveal(column):
+        self._advice_id += 1
+        while game.pending:
+            if not self.ask_reveal(game.pending[0]):
                 game.undo()  # cancelled: roll the move back
                 self.advise()
                 return
-        self.advise()
+        remaining = recommendation.plan[1:] if action == recommendation.first and not pending else ()
+        if remaining:
+            result = replace(recommendation, plan=remaining, note=game.plan_note(remaining))
+            self._finish_advice(self._advice_id, result)
+        elif game.won:
+            self._finish_advice(self._advice_id, Recommendation(status="won", note="All eight runs completed."))
+        else:
+            self.advise()
 
     def ask_reveal(self, column: int) -> bool:
         """Pick then confirm the card revealed in a column. False if cancelled."""
@@ -347,7 +430,7 @@ class SpiderApp:
             return True
 
     def undo(self):
-        if self.game and self.game.can_undo() and not self._busy:
+        if self.game and self.game.can_undo():
             self.game.undo()
             self.advise()
 

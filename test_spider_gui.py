@@ -1,11 +1,17 @@
+import gc
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from spider_gui_core import (
-    Action, Card, Game, SetupError, describe, encode, parse_setup,
+    DEEP_NODES, DEEP_SECONDS, QUICK_NODES, QUICK_SECONDS, Action, Card, Game,
+    Ledger, Position, SetupError, describe, encode, parse_setup,
 )
 
 try:
@@ -168,6 +174,38 @@ class RevealMemoryTests(unittest.TestCase):
         self.assertFalse(game.can_undo())
 
 
+class SaveLoadTests(unittest.TestCase):
+    def test_round_trip_preserves_board_undo_and_latest_card_memory(self):
+        game = Game.from_setup(SAMPLE, strict_stock=True)
+        move = Action("move", 1, 8, 1)
+        game.apply(move)
+        game.reveal_card(1, Card(9, 0))
+        game.undo()
+        game.set_covered_card(1, 4, Card(9, 2))
+        game.set_covered_card(1, 2, Card(9, 0))
+        game.apply(move)
+        game.apply(Action("draw"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "game.json"
+            game.save(path)
+            restored = Game.load(path)
+
+        self.assertEqual(restored.setup, game.setup)
+        self.assertTrue(restored.strict_stock)
+        self.assertEqual(restored.position, game.position)
+        self.assertEqual(restored.ledger.stock, game.ledger.stock)
+        self.assertEqual(restored.ledger.covered_cards, game.ledger.covered_cards)
+        self.assertEqual(restored.undo(), "Deal stock row 1")
+        self.assertEqual(restored.exposed(1), (Card(9, 2),))
+        self.assertEqual(restored.undo(), "10♦ --> J♦ (2 --> 9)")
+        self.assertEqual(restored.position, Game.from_setup(SAMPLE).position)
+        self.assertFalse(restored.can_undo())
+        self.assertEqual(restored.covered_card(1, 2), Card(9, 0))
+        self.assertEqual(restored.apply(move), [])
+        self.assertEqual(restored.exposed(1), (Card(9, 2),))
+
+
 def _tk_root():
     if tkinter is None:
         raise unittest.SkipTest("tkinter is not available in this Python")
@@ -183,11 +221,15 @@ class GuiTests(unittest.TestCase):
         from spider_gui import SpiderApp
         self.app = SpiderApp(self.root)
         self.app.load_sample()
-        self.assertTrue(self.app.start())
+        with patch.object(self.app, "advise"):
+            self.assertTrue(self.app.start())
         self.app.advise(sync=True)
 
     def tearDown(self):
         self.root.destroy()
+        del self.app, self.root
+        # Finalize destroyed Tk objects here before a search thread can collect them.
+        gc.collect()
 
     def test_board_shows_recommendation_and_columns(self):
         self.assertEqual(self.app.advice_var.get(), "10\u2666 --> J\u2666 (2 --> 9)")
@@ -229,6 +271,63 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.app.game.stocks_remaining, 4)
         self.app.undo()
         self.assertEqual(self.app.game.stocks_remaining, 5)
+
+    def test_save_and_load_buttons_restore_the_current_game(self):
+        self.app.advise = lambda: None
+        self.app.play(Action("draw"))
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "game.json")
+            with patch("spider_gui.filedialog.asksaveasfilename", return_value=path):
+                self.assertTrue(self.app.save_game())
+            self.app.new_setup()
+            with patch("spider_gui.filedialog.askopenfilename", return_value=path):
+                self.assertTrue(self.app.load_game())
+        self.assertIn("Stock rows remaining: 4", self.app.status_var.get())
+        self.app.undo()
+        self.assertEqual(self.app.game.stocks_remaining, 5)
+
+    def test_deep_search_runs_in_background_and_reuses_plan_until_win(self):
+        piles = ((13, 12), (11, 10), (9, 8), (7, 6), (5, 4), (3,), (2,), (1,), (), ())
+        self.app.game = Game(Position(tuple((0, bytes(pile)) for pile in piles), 5, 7), Ledger())
+        search_started, release_search = threading.Event(), threading.Event()
+        finished = tkinter.BooleanVar(master=self.root, value=False)
+        calls = []
+        original = Game.recommend
+
+        def recommend(game, node_cap=QUICK_NODES, seconds=QUICK_SECONDS):
+            calls.append((node_cap, seconds, threading.current_thread()))
+            search_started.set()
+            if not release_search.wait(timeout=5):
+                raise RuntimeError("The Tk callback did not run")
+            return original(game, node_cap, seconds)
+
+        original_finish = self.app._finish_advice
+
+        def finish(ticket, result):
+            original_finish(ticket, result)
+            if ticket == self.app._advice_id:
+                finished.set(True)
+
+        self.app._finish_advice = finish
+        with patch.object(Game, "recommend", recommend):
+            self.app.deep_button.invoke()
+            self.assertEqual(self.app.advice_var.get(), "Searching...")
+            self.assertTrue(search_started.wait(timeout=2))
+            self.root.after_idle(release_search.set)
+            timeout = self.root.after(3000, lambda: finished.set(True))
+            self.root.wait_variable(finished)
+            self.root.after_cancel(timeout)
+            self.assertEqual(calls[0][:2], (DEEP_NODES, DEEP_SECONDS))
+            self.assertIsNot(calls[0][2], threading.current_thread())
+            plan = self.app.recommendation.plan
+            self.assertEqual(self.app.plan_list.size(), len(plan))
+            self.assertGreater(len(plan), 1)
+            for index in range(len(plan)):
+                self.assertEqual(self.app.recommendation.plan, plan[index:])
+                self.app.apply_recommended()
+            self.assertTrue(self.app.game.won)
+            self.assertEqual(self.app.advice_var.get(), "Game won!")
+            self.assertEqual(len(calls), 1)
 
 
     def _annotate(self, column, index, *cards):

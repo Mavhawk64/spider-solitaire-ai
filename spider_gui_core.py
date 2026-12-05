@@ -5,8 +5,11 @@ as a ``spider_undo_search.Position`` with a persistent ``Ledger`` of learned
 hidden and stock cards, and asks the deterministic search for the next move.
 """
 
+import json
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from time import perf_counter
 from typing import NamedTuple
 
@@ -24,6 +27,9 @@ SUIT_NAMES = ("Clubs", "Diamonds", "Spades", "Hearts")
 SUIT_SYMBOLS = ("\u2667", "\u2666", "\u2660", "\u2665")  # ♧ ♦ ♠ ♥
 COPIES_PER_CARD = 2  # two decks
 TOTAL_RUNS = 8
+QUICK_NODES, QUICK_SECONDS = 8000, 2.0
+DEEP_NODES, DEEP_SECONDS = 40000, 12.0
+SAVE_VERSION = 1
 
 _ROW_RE = re.compile(r"^\s*([0-5])\s*[-:=.)]\s*(.*?)\s*$")
 _CARD_RE = re.compile(r"(10|[A2-9TJQK])([CDSH])", re.IGNORECASE)
@@ -137,6 +143,35 @@ class Snapshot:
     description: str
 
 
+def _saved_position(data) -> Position:
+    columns, drawn, runs = data["columns"], data["drawn"], data["runs"]
+    if len(columns) != COLUMN_COUNT or not (
+        type(drawn) is int and 0 <= drawn <= STOCK_ROWS
+        and type(runs) is int and 0 <= runs <= TOTAL_RUNS
+    ):
+        raise ValueError("Invalid saved board")
+    piles = []
+    for column, (covered, cards) in enumerate(columns):
+        if type(covered) is not int or not 0 <= covered <= (5 if column < 4 else 4):
+            raise ValueError("Invalid saved hidden-card count")
+        piles.append((covered, bytes(_saved_card(code) for code in cards)))
+    return Position(tuple(piles), drawn, runs)
+
+
+def _saved_card(code: int) -> int:
+    if type(code) is not int or not 0 <= code < 64 or not 1 <= (code & 15) <= 13:
+        raise ValueError("Invalid saved card code")
+    return code
+
+
+def _position_data(position: Position) -> dict:
+    return {
+        "columns": [[covered, list(cards)] for covered, cards in position.columns],
+        "drawn": position.drawn,
+        "runs": position.runs,
+    }
+
+
 @dataclass
 class Game:
     position: Position
@@ -158,6 +193,63 @@ class Game:
         for number, row in enumerate(rows[1:]):
             ledger.stock[number] = tuple(encode(card.rank, card.suit) for card in row)
         return cls(Position(columns, 0, 0), ledger, strict_stock, setup=tuple(rows))
+
+    def save(self, path) -> None:
+        """Save the current board, every undo snapshot and the latest card memory."""
+        data = {
+            "version": SAVE_VERSION,
+            "setup": "\n".join(
+                f"{index} - {''.join(card.code() for card in row)}" for index, row in enumerate(self.setup)
+            ),
+            "strict_stock": self.strict_stock,
+            "position": _position_data(self.position),
+            "history": [
+                {"position": _position_data(snapshot.position), "description": snapshot.description}
+                for snapshot in self.history
+            ],
+            "covered_cards": [
+                [column, index, code] for (column, index), code in sorted(self.ledger.covered_cards.items())
+            ],
+        }
+        path = Path(path)
+        # Finish writing before replacing an existing save.
+        stream = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+        temporary = Path(stream.name)
+        try:
+            with stream:
+                json.dump(data, stream, indent=2)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    @classmethod
+    def load(cls, path) -> "Game":
+        """Restore a saved game with the original stock rules and undo behavior."""
+        with Path(path).open(encoding="utf-8") as stream:
+            data = json.load(stream)
+        try:
+            if data["version"] != SAVE_VERSION:
+                raise ValueError("Unsupported save version")
+            if not isinstance(data["setup"], str) or type(data["strict_stock"]) is not bool:
+                raise ValueError("Invalid saved setup")
+            game = cls.from_setup(data["setup"], strict_stock=data["strict_stock"])
+            for column, index, code in data["covered_cards"]:
+                if type(column) is not int or type(index) is not int or (column, index) in game.ledger.covered_cards:
+                    raise ValueError("Invalid saved hidden slot")
+                game.set_covered_card(column, index, card_from_code(_saved_card(code)))
+            # A later correction to the ledger can change how a move would replay.
+            # Restore the exact boards used by Undo.
+            for item in data["history"]:
+                if not isinstance(item["description"], str):
+                    raise ValueError("Invalid saved move description")
+                game.history.append(Snapshot(_saved_position(item["position"]), item["description"]))
+            game.position = _saved_position(data["position"])
+            game.pending = [
+                column for column, (covered, cards) in enumerate(game.position.columns) if covered and not cards
+            ]
+        except (IndexError, KeyError, TypeError, ValueError) as error:
+            raise SetupError(f"Invalid save file: {error}") from error
+        return game
 
     # ---- board facts --------------------------------------------------
     @property
@@ -275,19 +367,19 @@ class Game:
         return snapshot.description
 
     # ---- advice -------------------------------------------------------
-    def recommend(self, node_cap: int = 20000, seconds: float = 4.0) -> Recommendation:
+    def recommend(self, node_cap: int = QUICK_NODES, seconds: float = QUICK_SECONDS) -> Recommendation:
         if self.pending:
             return Recommendation(status="none", note="Confirm the revealed card first.")
         if self.won:
             return Recommendation(status="won", note="All eight runs completed.")
         search = _PlanSearch(
-            self.position, self.ledger, self.strict_stock, Weights(), True, True,
+            self.position, self.ledger, self.strict_stock, Weights(), prune=True, stratify=True,
         )
         deadline = perf_counter() + seconds
         try:
             found = search.advance(None, self.position, node_cap, deadline)
         except _Plan as plan:
-            return Recommendation(plan.actions, "plan", self._plan_note(plan.actions), search.expanded)
+            return Recommendation(plan.actions, "plan", self.plan_note(plan.actions), search.expanded)
         except SearchLimit as limit:
             return self._fallback(f"Search stopped ({limit}); showing best-scored single move.", search.expanded)
         if found:  # pragma: no cover - _PlanSearch raises at the leaf instead
@@ -298,7 +390,8 @@ class Game:
             note="No line found from here. Undo to try another branch (what you learned is kept).",
         )
 
-    def _plan_note(self, plan: tuple[Action, ...]) -> str:
+    @staticmethod
+    def plan_note(plan: tuple[Action, ...]) -> str:
         return f"{len(plan)}-step line up to the next unknown card or win."
 
     def _fallback(self, note: str, expanded: int) -> Recommendation:
